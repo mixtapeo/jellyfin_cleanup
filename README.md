@@ -33,6 +33,13 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 - Supports dry-run mode (shows what would be deleted)
 - Supports matching by path substring for advanced setups (e.g., symlinked or remote folders)
 
+## my genuinely vibecoded features. im no perfect man
+- **MediaBrowser auth header**: Uses `Authorization: MediaBrowser Token="..."` instead of the deprecated `X-Emby-Token` header for compatibility with newer Jellyfin versions (e.g., `12.4.0`), and reports HTTP status codes if library lookup fails.
+- **`--min-watched-percent <PERCENT>`**: Filters episodes by watch progress (default: `90.0`) instead of `IsPlayed=true`, using `UserData.PlayedPercentage`, `PlaybackPositionTicks / RunTimeTicks`, or `100%` when `UserData.Played` is `true`.
+- **`--unsafe-predict-delete`**: Tracks the highest `(season, episode)` per `SeriesId` among qualifying watched episodes and also deletes earlier numbered episodes in that series (skips specials / season `0` and unnumbered episodes).
+- **Structured logging (`--log-file`, `-v` / `--verbose`)**: Timestamped logs for active run parameters, matched/deleted items, errors, and per-user summaries, with `DEBUG` skip reasons under `-v`.
+- **Automatic delete log**: Every non-dry run writes to `./logs/delete.log` by default (creating `./logs/` automatically) unless overridden with `--log-file`.
+
 ## Requirements
 - Python 3.x
 - `requests` library (`pip install requests`)
