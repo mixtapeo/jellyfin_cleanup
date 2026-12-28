@@ -1,0 +1,1 @@
+python3 jellyfin_cleanup.py --url http://localhost:8096 --apikey 2f5ed0168a1c490087eed6930c1592d5 --days 14 --library "anime" --dry-run

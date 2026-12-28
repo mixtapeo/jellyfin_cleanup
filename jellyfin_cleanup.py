@@ -17,6 +17,7 @@ Requires: requests
 """
 import argparse
 import logging
+import os
 import requests
 from datetime import datetime, timedelta, timezone
 
@@ -27,6 +28,9 @@ def setup_logging(log_file=None, verbose=False):
     level = logging.DEBUG if verbose else logging.INFO
     handlers = [logging.StreamHandler()]
     if log_file:
+        log_dir = os.path.dirname(log_file)
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
         handlers.append(logging.FileHandler(log_file, encoding="utf-8"))
     logging.basicConfig(
         level=level,
@@ -127,11 +131,18 @@ def main():
         action="store_true",
         help="Also delete earlier episodes in the same series when a later episode is watched and qualifies for deletion",
     )
-    parser.add_argument("--log-file", help="Path to write logs to in addition to console output")
+    parser.add_argument(
+        "--log-file",
+        help="Path to write logs to (defaults to ./logs/delete.log on non-dry runs)",
+    )
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
     args = parser.parse_args()
 
-    setup_logging(log_file=args.log_file, verbose=args.verbose)
+    log_file = args.log_file
+    if not log_file and not args.dry_run:
+        log_file = os.path.join(".", "logs", "delete.log")
+
+    setup_logging(log_file=log_file, verbose=args.verbose)
     logger.info(
         "Starting cleanup: library='%s', days=%d, min_watched_percent=%.1f%%, dry_run=%s, unsafe_predict_delete=%s",
         args.library,
