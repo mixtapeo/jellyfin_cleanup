@@ -54,9 +54,21 @@ def get_watched_episodes(jellyfin_url, api_key, user_id):
         "IncludeItemTypes": "Episode",
         "IsPlayed": "true",
         "Recursive": "true",
-        "Fields": "Path,DatePlayed,SeriesName,SeasonName,Name,ParentId,AncestorIds"
+        "Fields": "Path,DatePlayed,SeriesName,SeasonName,Name,ParentId,SeriesId,AncestorIds,ParentIndexNumber,IndexNumber"
     }
     resp = requests.get(f"{jellyfin_url}/Users/{user_id}/Items", params=params, headers=auth_headers(api_key))
+    resp.raise_for_status()
+    return resp.json().get("Items", [])
+
+
+def get_library_episodes(jellyfin_url, api_key, library_id):
+    params = {
+        "ParentId": library_id,
+        "Recursive": "true",
+        "IncludeItemTypes": "Episode",
+        "Fields": "Path,SeriesName,SeasonName,Name,ParentId,SeriesId,ParentIndexNumber,IndexNumber"
+    }
+    resp = requests.get(f"{jellyfin_url}/Items", params=params, headers=auth_headers(api_key))
     resp.raise_for_status()
     return resp.json().get("Items", [])
 
@@ -76,6 +88,11 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Only print what would be deleted")
     parser.add_argument("--match-substring", help="Substring to match in episode path (fallback for library issues)")
     parser.add_argument("--buffer", help="Number of episodes to keep from last to delete")
+    parser.add_argument(
+        "--unsafe-predict-delete",
+        action="store_true",
+        help="Also delete earlier episodes in the same series when a later episode is watched and qualifies for deletion",
+    )
     args = parser.parse_args()
 
     # Find the library ID and path
@@ -127,12 +144,16 @@ def main():
     print(f"[DEBUG] Library ID: {library_id}")
     print(f"[DEBUG] Library item IDs: {list(library_item_ids)[:10]} ... total {len(library_item_ids)} IDs")
 
+    library_episodes = get_library_episodes(args.url, args.apikey, library_id) if args.unsafe_predict_delete else []
+    deleted_ids = set()
+
     users = get_users(args.url, args.apikey)
     for user in users:
         user_id = user["Id"]
         print(f"Checking watched episodes for user: {user['Name']}")
         episodes = get_watched_episodes(args.url, args.apikey, user_id)
         matched = 0
+        max_watched_by_series = {}
         for ep in episodes:
             ep_path = ep.get("Path")
             parent_id = ep.get("ParentId")
@@ -166,34 +187,76 @@ def main():
             user_data = ep.get("UserData", {})
             played = user_data.get("Played")
             play_count = user_data.get("PlayCount", 0)
+            qualifies = False
+            dt_played = None
             if cutoff is None:
-                if played or play_count > 0:
-                    matched += 1
-                    path = ep_path
-                    desc = f"{ep.get('SeriesName', '?')} - {ep.get('SeasonName', '?')} - {ep.get('Name', '?')}"
-                    print(f"Would delete: {desc}\n  Path: {path}")
-                    if not args.dry_run:
-                        try:
-                            delete_episode(args.url, args.apikey, ep["Id"])
-                            print("  Deleted.")
-                        except Exception as e:
-                            print(f"  Failed to delete: {e}")
+                qualifies = bool(played or play_count > 0)
+            elif date_played:
+                # DatePlayed is in ISO format
+                dt_played = datetime.strptime(date_played[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+                qualifies = dt_played < cutoff
+            if not qualifies:
                 continue
-            if not date_played:
-                continue
-            # DatePlayed is in ISO format
-            dt_played = datetime.strptime(date_played[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
-            if dt_played < cutoff:
-                matched += 1
+
+            matched += 1
+            season_num = ep.get("ParentIndexNumber")
+            ep_num = ep.get("IndexNumber")
+            if args.unsafe_predict_delete and series_id and season_num and season_num > 0 and ep_num is not None:
+                key = (season_num, ep_num)
+                if series_id not in max_watched_by_series or key > max_watched_by_series[series_id]:
+                    max_watched_by_series[series_id] = key
+
+            if ep["Id"] not in deleted_ids:
                 path = ep_path
                 desc = f"{ep.get('SeriesName', '?')} - {ep.get('SeasonName', '?')} - {ep.get('Name', '?')}"
-                print(f"Would delete: {desc}\n  Path: {path}\n  Watched: {dt_played}")
+                if dt_played is not None:
+                    print(f"Would delete: {desc}\n  Path: {path}\n  Watched: {dt_played}")
+                else:
+                    print(f"Would delete: {desc}\n  Path: {path}")
                 if not args.dry_run:
                     try:
                         delete_episode(args.url, args.apikey, ep["Id"])
+                        deleted_ids.add(ep["Id"])
                         print("  Deleted.")
                     except Exception as e:
                         print(f"  Failed to delete: {e}")
+                else:
+                    deleted_ids.add(ep["Id"])
+
+        if args.unsafe_predict_delete and max_watched_by_series:
+            for ep in library_episodes:
+                ep_id = ep.get("Id")
+                if not ep_id or ep_id in deleted_ids:
+                    continue
+                series_id = ep.get("SeriesId")
+                if series_id not in max_watched_by_series:
+                    continue
+                ep_path = ep.get("Path")
+                if args.match_substring and (not ep_path or args.match_substring not in ep_path):
+                    continue
+                season_num = ep.get("ParentIndexNumber")
+                ep_num = ep.get("IndexNumber")
+                # Skip specials (season 0) and unnumbered episodes
+                if not season_num or season_num <= 0 or ep_num is None:
+                    continue
+                trigger = max_watched_by_series[series_id]
+                if (season_num, ep_num) < trigger:
+                    matched += 1
+                    desc = f"{ep.get('SeriesName', '?')} - {ep.get('SeasonName', '?')} - {ep.get('Name', '?')}"
+                    print(
+                        f"Would delete (predicted from S{trigger[0]:02d}E{trigger[1]:02d}): {desc}\n"
+                        f"  Path: {ep_path}"
+                    )
+                    if not args.dry_run:
+                        try:
+                            delete_episode(args.url, args.apikey, ep_id)
+                            deleted_ids.add(ep_id)
+                            print("  Deleted.")
+                        except Exception as e:
+                            print(f"  Failed to delete: {e}")
+                    else:
+                        deleted_ids.add(ep_id)
+
         if args.dry_run and matched == 0:
             print("  No watched episodes matched criteria for deletion.")
 
