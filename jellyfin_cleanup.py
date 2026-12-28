@@ -16,9 +16,24 @@ Arguments:
 Requires: requests
 """
 import argparse
+import logging
 import requests
-import os
 from datetime import datetime, timedelta, timezone
+
+logger = logging.getLogger("jellyfin_cleanup")
+
+
+def setup_logging(log_file=None, verbose=False):
+    level = logging.DEBUG if verbose else logging.INFO
+    handlers = [logging.StreamHandler()]
+    if log_file:
+        handlers.append(logging.FileHandler(log_file, encoding="utf-8"))
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        handlers=handlers,
+    )
 
 
 def auth_headers(api_key):
@@ -49,16 +64,29 @@ def get_libraries(jellyfin_url, api_key):
     raise Exception(f"Could not retrieve libraries. Tried: {', '.join(errors)}")
 
 
-def get_watched_episodes(jellyfin_url, api_key, user_id):
+def get_episodes_for_user(jellyfin_url, api_key, user_id):
     params = {
         "IncludeItemTypes": "Episode",
-        "IsPlayed": "true",
         "Recursive": "true",
-        "Fields": "Path,DatePlayed,SeriesName,SeasonName,Name,ParentId,SeriesId,AncestorIds,ParentIndexNumber,IndexNumber"
+        "Fields": "Path,DatePlayed,SeriesName,SeasonName,Name,ParentId,SeriesId,AncestorIds,ParentIndexNumber,IndexNumber,RunTimeTicks"
     }
     resp = requests.get(f"{jellyfin_url}/Users/{user_id}/Items", params=params, headers=auth_headers(api_key))
     resp.raise_for_status()
     return resp.json().get("Items", [])
+
+
+def get_watched_percent(ep):
+    user_data = ep.get("UserData", {})
+    pct = user_data.get("PlayedPercentage")
+    if pct is not None:
+        return float(pct)
+    pos = user_data.get("PlaybackPositionTicks", 0) or 0
+    runtime = ep.get("RunTimeTicks", 0) or 0
+    if runtime > 0 and pos > 0:
+        return (pos / runtime) * 100.0
+    if user_data.get("Played"):
+        return 100.0
+    return 0.0
 
 
 def get_library_episodes(jellyfin_url, api_key, library_id):
@@ -89,11 +117,29 @@ def main():
     parser.add_argument("--match-substring", help="Substring to match in episode path (fallback for library issues)")
     parser.add_argument("--buffer", help="Number of episodes to keep from last to delete")
     parser.add_argument(
+        "--min-watched-percent",
+        type=float,
+        default=90.0,
+        help="Minimum watched percentage to treat an episode as watched (default: 90)",
+    )
+    parser.add_argument(
         "--unsafe-predict-delete",
         action="store_true",
         help="Also delete earlier episodes in the same series when a later episode is watched and qualifies for deletion",
     )
+    parser.add_argument("--log-file", help="Path to write logs to in addition to console output")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
     args = parser.parse_args()
+
+    setup_logging(log_file=args.log_file, verbose=args.verbose)
+    logger.info(
+        "Starting cleanup: library='%s', days=%d, min_watched_percent=%.1f%%, dry_run=%s, unsafe_predict_delete=%s",
+        args.library,
+        args.days,
+        args.min_watched_percent,
+        args.dry_run,
+        args.unsafe_predict_delete,
+    )
 
     # Find the library ID and path
     libraries = get_libraries(args.url, args.apikey)
@@ -111,12 +157,12 @@ def main():
                     library_path = locs[0]
             break
     if not library_id or not library_path:
-        print(f"Library '{args.library}' not found or has no path. Available libraries:")
+        logger.error("Library '%s' not found or has no path. Available libraries:", args.library)
         for lib in libraries:
             name = lib.get('Name')
             lid = lib.get('Id')
             path = lib.get('Path') or (lib.get('Locations')[0] if isinstance(lib.get('Locations'), list) and lib.get('Locations') else None)
-            print(f"  {name} (ID: {lid}) Path: {path}")
+            logger.info("  %s (ID: %s) Path: %s", name, lid, path)
         return
 
     if args.days == 0:
@@ -141,8 +187,8 @@ def main():
         return ids
 
     library_item_ids = get_library_item_ids(args.url, args.apikey, library_id)
-    print(f"[DEBUG] Library ID: {library_id}")
-    print(f"[DEBUG] Library item IDs: {list(library_item_ids)[:10]} ... total {len(library_item_ids)} IDs")
+    logger.debug("Library ID: %s", library_id)
+    logger.debug("Library item IDs: %s ... total %d IDs", list(library_item_ids)[:10], len(library_item_ids))
 
     library_episodes = get_library_episodes(args.url, args.apikey, library_id) if args.unsafe_predict_delete else []
     deleted_ids = set()
@@ -150,23 +196,26 @@ def main():
     users = get_users(args.url, args.apikey)
     for user in users:
         user_id = user["Id"]
-        print(f"Checking watched episodes for user: {user['Name']}")
-        episodes = get_watched_episodes(args.url, args.apikey, user_id)
+        logger.info("Checking episodes for user: %s", user["Name"])
+        episodes = get_episodes_for_user(args.url, args.apikey, user_id)
         matched = 0
+        deleted_count = 0
         max_watched_by_series = {}
         for ep in episodes:
+            watched_pct = get_watched_percent(ep)
+            if watched_pct < args.min_watched_percent:
+                continue
             ep_path = ep.get("Path")
             parent_id = ep.get("ParentId")
             series_id = ep.get("SeriesId")
-            print(f"  [DEBUG] Library path: {library_path}")
-            print(f"  [DEBUG] Episode path: {ep_path}")
-            print(f"  [DEBUG] ParentId: {parent_id}")
-            print(f"  [DEBUG] SeriesId: {series_id}")
-            print(f"  [DEBUG] LibraryId: {library_id}")
+            logger.debug("Library path: %s", library_path)
+            logger.debug("Episode path: %s", ep_path)
+            logger.debug("ParentId: %s | SeriesId: %s | LibraryId: %s", parent_id, series_id, library_id)
+            logger.debug("Watched: %.1f%% (min: %.1f%%)", watched_pct, args.min_watched_percent)
             # Fallback: match by substring in path if provided
             if args.match_substring:
                 if not ep_path or args.match_substring not in ep_path:
-                    print(f"  [DEBUG] Skipped: Path does not contain substring '{args.match_substring}'.")
+                    logger.debug("Skipped: path does not contain substring '%s'.", args.match_substring)
                     continue
             else:
                 # Also match if ParentId or SeriesId matches the library_id directly or in library_item_ids
@@ -176,25 +225,25 @@ def main():
                     parent_id == library_id or
                     series_id == library_id
                 ):
-                    print("  [DEBUG] Skipped: ParentId/SeriesId not in library or not matching library_id.")
+                    logger.debug("Skipped: ParentId/SeriesId not in library or not matching library_id.")
                     continue
             # Use DatePlayed, or fallback to UserData.LastPlayedDate
             date_played = ep.get("DatePlayed")
             if not date_played:
                 user_data = ep.get("UserData", {})
                 date_played = user_data.get("LastPlayedDate")
-            # If --days 0, match all watched episodes (PlayCount > 0 or Played: true)
-            user_data = ep.get("UserData", {})
-            played = user_data.get("Played")
-            play_count = user_data.get("PlayCount", 0)
             qualifies = False
             dt_played = None
             if cutoff is None:
-                qualifies = bool(played or play_count > 0)
+                qualifies = True
             elif date_played:
                 # DatePlayed is in ISO format
                 dt_played = datetime.strptime(date_played[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
                 qualifies = dt_played < cutoff
+                if not qualifies:
+                    logger.debug("Skipped (too recent): %s watched %s (cutoff %s)", ep_path, dt_played, cutoff)
+            else:
+                logger.debug("Skipped (no LastPlayedDate/DatePlayed): %s", ep_path)
             if not qualifies:
                 continue
 
@@ -210,16 +259,17 @@ def main():
                 path = ep_path
                 desc = f"{ep.get('SeriesName', '?')} - {ep.get('SeasonName', '?')} - {ep.get('Name', '?')}"
                 if dt_played is not None:
-                    print(f"Would delete: {desc}\n  Path: {path}\n  Watched: {dt_played}")
+                    logger.info("Would delete: %s | Path: %s | Watched: %s (%.1f%%)", desc, path, dt_played, watched_pct)
                 else:
-                    print(f"Would delete: {desc}\n  Path: {path}")
+                    logger.info("Would delete: %s | Path: %s | Watched: %.1f%%", desc, path, watched_pct)
                 if not args.dry_run:
                     try:
                         delete_episode(args.url, args.apikey, ep["Id"])
                         deleted_ids.add(ep["Id"])
-                        print("  Deleted.")
+                        deleted_count += 1
+                        logger.info("Deleted: %s", desc)
                     except Exception as e:
-                        print(f"  Failed to delete: {e}")
+                        logger.error("Failed to delete %s: %s", desc, e)
                 else:
                     deleted_ids.add(ep["Id"])
 
@@ -243,22 +293,28 @@ def main():
                 if (season_num, ep_num) < trigger:
                     matched += 1
                     desc = f"{ep.get('SeriesName', '?')} - {ep.get('SeasonName', '?')} - {ep.get('Name', '?')}"
-                    print(
-                        f"Would delete (predicted from S{trigger[0]:02d}E{trigger[1]:02d}): {desc}\n"
-                        f"  Path: {ep_path}"
+                    logger.info(
+                        "Would delete (predicted from S%02dE%02d): %s | Path: %s",
+                        trigger[0],
+                        trigger[1],
+                        desc,
+                        ep_path,
                     )
                     if not args.dry_run:
                         try:
                             delete_episode(args.url, args.apikey, ep_id)
                             deleted_ids.add(ep_id)
-                            print("  Deleted.")
+                            deleted_count += 1
+                            logger.info("Deleted: %s", desc)
                         except Exception as e:
-                            print(f"  Failed to delete: {e}")
+                            logger.error("Failed to delete %s: %s", desc, e)
                     else:
                         deleted_ids.add(ep_id)
 
-        if args.dry_run and matched == 0:
-            print("  No watched episodes matched criteria for deletion.")
+        if matched == 0:
+            logger.info("No episodes matched criteria for deletion for user: %s", user["Name"])
+        else:
+            logger.info("User %s summary: matched=%d, deleted=%d", user["Name"], matched, deleted_count)
 
 if __name__ == "__main__":
     main()
